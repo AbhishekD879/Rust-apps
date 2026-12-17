@@ -1,0 +1,9 @@
+/target/
+/bin/
+*.log
+/abc
+# Sign-in files never belong here (they live in %USERPROFILE%\.gdrive-nfs), but just in case:
+client.json
+client_secret*.json
+credentials.json
+accounts/

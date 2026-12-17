@@ -1,0 +1,2 @@
+// Icon resource 1: used by Explorer for the exe and by GPUI for the window and taskbar.
+1 ICON "app.ico"

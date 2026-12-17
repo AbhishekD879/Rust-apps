@@ -1,0 +1,5 @@
+# Only the app folders and repo docs are tracked.
+/*
+!/.gitignore
+!/README.md
+!/gdrive-nfs/

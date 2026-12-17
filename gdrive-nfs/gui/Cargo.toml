@@ -1,0 +1,21 @@
+[package]
+name = "gdrive-nfs-gui"
+version = "0.1.0"
+edition = "2024"
+description = "Desktop app for gdrive-nfs: mount Google Drives as Windows drive letters"
+build = "build.rs"
+
+[[bin]]
+name = "gdrive-nfs-app"
+path = "src/main.rs"
+
+[build-dependencies]
+embed-resource = "3"
+
+[dependencies]
+gdrive-nfs = { path = ".." }
+gpui-kit = "1.0.0"
+anyhow = "1.0.105"
+tokio = { version = "1.54.2", features = ["full"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
