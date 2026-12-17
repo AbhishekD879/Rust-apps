@@ -221,6 +221,21 @@ fn main() {
     let rm = rpc.nfs(12, Buf(Vec::new()).opaque(&root).opaque(b"twenty.bin"));
     ok("remove twenty.bin", rm[..4] == [0, 0, 0, 0] && !dir.join("twenty.bin").exists());
 
+    // Folders: rename one that has a subfolder (Explorer's "New folder" then typing a name),
+    // never overwrite another folder, never move a folder into itself.
+    let mk = rpc.nfs(9, Buf(Vec::new()).opaque(&subfh).opaque(b"deep").empty_sattr());
+    ok("mkdir sub/deep", mk[..4] == [0, 0, 0, 0]);
+    let rn = rpc.nfs(14, Buf(Vec::new()).opaque(&root).opaque(b"sub").opaque(&root).opaque(b"renamed"));
+    ok("rename folder sub -> renamed", rn[..4] == [0, 0, 0, 0] && dir.join("renamed/deep").is_dir() && !dir.join("sub").exists());
+    let (renamed, _) = lookup(&mut rpc, &root, "renamed").expect("lookup renamed");
+    ok("renamed folder's contents reachable", lookup(&mut rpc, &renamed, "deep").is_some());
+    rpc.nfs(9, Buf(Vec::new()).opaque(&root).opaque(b"other").empty_sattr());
+    let x = rpc.nfs(14, Buf(Vec::new()).opaque(&root).opaque(b"renamed").opaque(&root).opaque(b"other"));
+    ok("folder never overwrites a folder (EXIST)", x[..4] == 17u32.to_be_bytes() && dir.join("renamed").is_dir() && dir.join("other").is_dir());
+    let (deep, _) = lookup(&mut rpc, &renamed, "deep").expect("lookup deep");
+    let x = rpc.nfs(14, Buf(Vec::new()).opaque(&root).opaque(b"renamed").opaque(&deep).opaque(b"loop"));
+    ok("folder cannot move into itself (INVAL)", x[..4] == 22u32.to_be_bytes() && dir.join("renamed").is_dir());
+
     // Create then delete before the upload: nothing may appear afterwards.
     let tmp = create(&mut rpc, &root, "ephemeral.txt");
     write(&mut rpc, &tmp, 0, b"x");

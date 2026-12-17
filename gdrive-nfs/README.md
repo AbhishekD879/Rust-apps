@@ -75,14 +75,22 @@ gdrive-nfs mount personal Y:
   retry with backoff up to every 60 s, and the data stays in the spool meanwhile.
 - Expired cache entries are swept every 30 s. The server logs a status line every 10 minutes
   (files known, pending uploads, cache size, API calls).
-- The mount uses 1 MB read/write sizes (`rsize=1024,wsize=1024`).
+- The mount uses 1 MB read/write sizes, a 10 s timeout (the most Windows allows) with 10 retries,
+  so slow Google responses do not turn into copy or delete errors. Each upload locks only its own
+  file: deleting or renaming one file never waits for another file's upload.
+
+## Files and folders
+- Renaming and moving **files and folders** inside a drive is a real rename on Google Drive: it is
+  one Drive API call that keeps the file's id, sharing and history (nothing is downloaded or
+  re-uploaded).
+  A folder never replaces another folder. Moving between two drives copies (Windows does that).
+- **Google Docs, Sheets, Slides, Forms** have no file content to download. They show up as
+  read-only shortcuts, e.g. `Budget (Google Sheet).url`: double-click opens the document in the
+  browser. Deleting a shortcut moves the document to the Drive Trash; renaming one is refused
+  (rename it on drive.google.com).
 
 ## Limits
-- Windows' NFS client renames and moves files by **copying then deleting**, so renaming a big file
-  downloads and re-uploads it. Renaming **folders** is not supported. Moving files between two
-  drives works (Windows copies them).
-- Google Docs/Sheets/Slides are not exported. If a folder holds several files with the same name
-  (Drive allows that), only the first is visible.
+- If a folder holds several files with the same name (Drive allows that), only the first is visible.
 - Changes made elsewhere (drive.google.com, phone) show up within 10 seconds.
 - Deleting goes to the Google Drive **Trash**.
 - Ctrl+C uploads pending changes before exiting. If an upload still fails, a copy is saved in
@@ -109,9 +117,20 @@ cargo run --release --example smoke -- 127.0.0.1:111 a C:\test\a b
 cargo test --release
 ```
 `C:\test\a` needs `hello.txt` containing `hello from disk` + newline, and `big.bin` (300000 bytes,
-byte *i* = *i* mod 251). The smoke test (30 checks) speaks raw NFS: it mounts drives by name,
-reads, writes, writes and reads a 20 MB file across chunk boundaries, truncates, renames, refuses
+byte *i* = *i* mod 251). The smoke test (36 checks) speaks raw NFS: it mounts drives by name,
+reads, writes, writes and reads a 20 MB file across chunk boundaries, truncates, renames files and
+folders, refuses folder overwrites and loops, refuses
 moves between drives, and deletes.
 
 With a drive mounted as `X:`, `scripts\test-mount.ps1 -Drive X: -Served <folder>` checks it through
 normal Windows file operations.
+
+## Patched dependencies
+Two crates are vendored in `vendor/` with one change each (marked `gdrive-nfs patch`), wired in
+through `[patch.crates-io]` in `Cargo.toml`:
+- **nfsserve 0.11**: the MOUNT export list names every drive (`/main`, `/Y`, ...). Without that,
+  Windows' NFS client never sends a rename: it refuses folder renames ("Access denied") and
+  copies then deletes files instead.
+- **opendal-service-gdrive 0.60**: moving to another folder sends `addParents`/`removeParents` as
+  URL parameters, where the Drive API reads them (in the request body they were ignored, so a
+  move only renamed the file in place).

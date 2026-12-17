@@ -10,7 +10,7 @@ bytes = "1"
 nfsserve = "0.11.0"
 # Default features carry the HTTPS client and request-signing crypto that the gdrive service needs.
 opendal = { version = "0.60.0", features = ["services-gdrive", "services-fs"] }
-reqwest = { version = "0.13", features = ["form", "json"] }
+reqwest = { version = "0.13", features = ["form", "json", "query"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["full"] }
@@ -19,3 +19,12 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 [workspace]
 members = [".", "gui"]
+
+# Patched dependencies, vendored. nfsserve 0.11 with one change: the export list names every drive (see the note in
+# vendor/nfsserve/src/mount_handlers.rs). Windows needs it to rename folders and to rename
+# files without copying them.
+[patch.crates-io]
+nfsserve = { path = "vendor/nfsserve" }
+# OpenDAL's Google Drive service with one fix: moving a file or folder to another folder
+# (see vendor/opendal-service-gdrive/src/core.rs, gdrive_patch_metadata_request).
+opendal-service-gdrive = { path = "vendor/opendal-service-gdrive" }

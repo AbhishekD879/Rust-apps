@@ -69,7 +69,7 @@ async fn main() -> Result<()> {
         ["logout", name] => login::logout(name).await,
         ["mount", name, letter] => {
             mounts::mount(name, letter)?;
-            println!("{} is now drive {name}", mounts::drive_letter(letter)?);
+            println!("{name} is now drive {}", mounts::drive_letter(letter)?);
             Ok(())
         }
         ["unmount", letter] | ["umount", letter] => {

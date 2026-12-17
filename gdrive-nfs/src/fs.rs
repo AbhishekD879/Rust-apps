@@ -66,6 +66,72 @@ struct Dirty {
     retry_at: Instant,
 }
 
+/// A Google Docs/Sheets/Slides/... file. These have no bytes to download, so they are shown as a
+/// read-only Internet Shortcut ("Name (Google Doc).url") that opens the document in the browser.
+#[derive(Clone)]
+struct Native {
+    /// The document's real path on Drive (the node path is the shortcut's name).
+    real_path: String,
+    /// Drive file id, looked up the first time the shortcut is read.
+    drive_id: Option<String>,
+}
+
+/// Every shortcut has this exact size, so its size is known before the Drive id is looked up.
+const SHORTCUT_LEN: u64 = 512;
+
+/// "application/vnd.google-apps.spreadsheet" -> "Google Sheet".
+fn native_label(mime: &str) -> &'static str {
+    match mime.rsplit('.').next().unwrap_or("") {
+        "document" => "Google Doc",
+        "spreadsheet" => "Google Sheet",
+        "presentation" => "Google Slides",
+        "form" => "Google Form",
+        "drawing" => "Google Drawing",
+        "site" => "Google Site",
+        "map" => "Google My Map",
+        "jam" => "Jamboard",
+        "script" => "Apps Script",
+        "shortcut" => "Drive shortcut",
+        _ => "Google file",
+    }
+}
+
+fn is_native(meta: &opendal::Metadata) -> bool {
+    meta.content_type().is_some_and(|m| m.starts_with("application/vnd.google-apps.") && !m.ends_with(".folder"))
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_is_fixed_size_and_valid() {
+        let s = shortcut_bytes("https://drive.google.com/open?id=abc123");
+        assert_eq!(s.len() as u64, SHORTCUT_LEN);
+        let text = String::from_utf8(s).unwrap();
+        assert!(text.starts_with("[InternetShortcut]\r\nURL=https://drive.google.com/open?id=abc123\r\n"));
+        assert_eq!(shortcut_bytes(&"x".repeat(2000)).len() as u64, SHORTCUT_LEN);
+    }
+
+    #[test]
+    fn labels() {
+        assert_eq!(native_label("application/vnd.google-apps.spreadsheet"), "Google Sheet");
+        assert_eq!(native_label("application/vnd.google-apps.document"), "Google Doc");
+        assert_eq!(native_label("application/vnd.google-apps.something-new"), "Google file");
+    }
+}
+
+/// The .url file content for a Google document, padded with blank lines to SHORTCUT_LEN.
+fn shortcut_bytes(url: &str) -> Vec<u8> {
+    let mut s = format!("[InternetShortcut]\r\nURL={url}\r\n").into_bytes();
+    s.truncate(SHORTCUT_LEN as usize - 2);
+    while s.len() + 2 <= SHORTCUT_LEN as usize {
+        s.extend_from_slice(b"\r\n");
+    }
+    s.resize(SHORTCUT_LEN as usize, b' ');
+    s
+}
+
 #[derive(Default)]
 struct State {
     nodes: HashMap<fileid3, Node>,
@@ -74,6 +140,7 @@ struct State {
     attrs: HashMap<fileid3, (fattr3, Instant)>,
     listings: HashMap<fileid3, Listing>,
     dirty: HashMap<fileid3, Dirty>,
+    native: HashMap<fileid3, Native>,
 }
 
 impl State {
@@ -133,7 +200,14 @@ pub struct DriveFs {
     cache: Arc<Mutex<ChunkCache>>,
     /// Added to file ids in cache keys (file ids are only unique within one drive).
     cache_ns: u64,
+    /// Serialises background flush passes (one pass at a time).
     flush_lock: tokio::sync::Mutex<()>,
+    /// Held while one file is uploading, so deleting or renaming that file waits for it, and
+    /// only for it (not for every other upload in the queue).
+    upload_locks: KeyedLocks<fileid3>,
+    /// Sign-in used to look up Drive ids for Google-document shortcuts (None for local test drives).
+    creds: RwLock<Option<crate::login::Credentials>>,
+    token: tokio::sync::Mutex<Option<(String, Instant)>>,
     pub stats: Arc<Stats>,
 }
 
@@ -301,8 +375,136 @@ impl DriveFs {
             cache: READ_CACHE.clone(),
             cache_ns: NEXT_CACHE_NS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 40,
             flush_lock: tokio::sync::Mutex::new(()),
+            upload_locks: KeyedLocks::default(),
+            creds: RwLock::new(None),
+            token: tokio::sync::Mutex::new(None),
             stats: Arc::new(Stats::default()),
         })
+    }
+
+    /// Give the drive its sign-in, used to open Google documents in the browser.
+    pub fn set_credentials(&self, creds: crate::login::Credentials) {
+        *self.creds.write().unwrap() = Some(creds);
+        if let Ok(mut t) = self.token.try_lock() {
+            *t = None;
+        }
+    }
+
+    async fn access_token(&self) -> Option<String> {
+        let creds = self.creds.read().unwrap().clone()?;
+        let mut t = self.token.lock().await;
+        if let Some((tok, at)) = t.as_ref()
+            && at.elapsed() < Duration::from_secs(45 * 60)
+        {
+            return Some(tok.clone());
+        }
+        let tok = crate::login::access_token(&creds).await.ok()?;
+        *t = Some((tok.clone(), Instant::now()));
+        Some(tok)
+    }
+
+    /// Drive file id of `path` ("a/b/Doc"), found by walking the folders from My Drive.
+    async fn drive_id(&self, path: &str) -> Option<String> {
+        let token = self.access_token().await?;
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(20)).build().ok()?;
+        let mut parent = "root".to_string();
+        for seg in path.split('/').filter(|s| !s.is_empty()) {
+            let name = seg.replace('\\', "\\\\").replace('\'', "\\'");
+            let q = format!("name = '{name}' and '{parent}' in parents and trashed = false");
+            let v: serde_json::Value = client
+                .get("https://www.googleapis.com/drive/v3/files")
+                .bearer_auth(&token)
+                .query(&[("q", q.as_str()), ("fields", "files(id)"), ("pageSize", "1"), ("supportsAllDrives", "true"), ("includeItemsFromAllDrives", "true")])
+                .send()
+                .await
+                .ok()?
+                .json()
+                .await
+                .ok()?;
+            parent = v["files"][0]["id"].as_str()?.to_string();
+        }
+        Some(parent)
+    }
+
+    /// Content of a Google-document shortcut: opens the document itself, or a Drive search for it.
+    async fn shortcut_content(&self, id: fileid3) -> Result<Vec<u8>, nfsstat3> {
+        let native = self.state.lock().unwrap().native.get(&id).cloned().ok_or(nfsstat3::NFS3ERR_STALE)?;
+        let drive_id = match native.drive_id {
+            Some(d) => Some(d),
+            None => {
+                let found = self.drive_id(&native.real_path).await;
+                if let (Some(d), Some(n)) = (&found, self.state.lock().unwrap().native.get_mut(&id)) {
+                    n.drive_id = Some(d.clone());
+                }
+                found
+            }
+        };
+        let url = match drive_id {
+            Some(d) => format!("https://drive.google.com/open?id={d}"),
+            None => {
+                let name = native.real_path.rsplit('/').next().unwrap_or(&native.real_path);
+                let q: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+                format!("https://drive.google.com/drive/search?q={q}")
+            }
+        };
+        Ok(shortcut_bytes(&url))
+    }
+
+    fn native_of(&self, id: fileid3) -> Option<Native> {
+        self.state.lock().unwrap().native.get(&id).cloned()
+    }
+
+    /// Rename or move a folder. Drive moves it by id, contents included, so here only the
+    /// paths of the folder and of everything known below it change.
+    #[allow(clippy::too_many_arguments)]
+    async fn rename_dir(
+        &self,
+        id: fileid3,
+        node: &Node,
+        from_dirid: fileid3,
+        from_name: &str,
+        to_dirid: fileid3,
+        to_name: &str,
+        to_path: String,
+    ) -> Result<(), nfsstat3> {
+        // Uploads inside the folder use paths: if any are pending, let the running upload pass
+        // finish and hold new ones off. A folder with nothing pending (e.g. a new, empty
+        // "New folder" being named) does not wait for unrelated uploads.
+        let has_pending = {
+            let st = self.state.lock().unwrap();
+            let prefix = format!("{}/", node.path);
+            st.dirty.keys().any(|d| st.nodes.get(d).is_some_and(|n| n.path.starts_with(&prefix)))
+        };
+        let _f = if has_pending { Some(self.flush_lock.lock().await) } else { None };
+        // A folder path without the trailing slash passes OpenDAL's file-path check; the Drive
+        // service resolves it by name and moves the folder itself.
+        self.op().rename(&node.path, &to_path).await.map_err(|e| {
+            tracing::warn!("[{}] could not rename folder {} -> {to_path}: {e}", self.name, node.path);
+            self.map_err(e)
+        })?;
+        let old = node.path.clone();
+        let prefix = format!("{old}/");
+        let mut st = self.state.lock().unwrap();
+        let moved: Vec<(String, fileid3)> =
+            st.by_path.iter().filter(|(p, _)| **p == old || p.starts_with(&prefix)).map(|(p, i)| (p.clone(), *i)).collect();
+        for (p, i) in moved {
+            let new_path = format!("{to_path}{}", &p[old.len()..]);
+            st.by_path.remove(&p);
+            st.by_path.insert(new_path.clone(), i);
+            if let Some(n) = st.nodes.get_mut(&i) {
+                n.path = new_path;
+            }
+            if let Some(n) = st.native.get_mut(&i) {
+                n.real_path = format!("{to_path}{}", &n.real_path[old.len()..]);
+            }
+        }
+        if let Some(n) = st.nodes.get_mut(&id) {
+            n.parent = to_dirid;
+        }
+        st.attrs.remove(&id);
+        st.listing_remove(from_dirid, from_name);
+        st.listing_insert(to_dirid, to_name, id);
+        Ok(())
     }
 
     fn op(&self) -> Operator {
@@ -368,16 +570,31 @@ impl DriveFs {
                 continue; // some backends include the directory itself
             }
             let name = e.name().trim_end_matches('/');
+            let is_dir = e.metadata().is_dir();
+            let native = !is_dir && is_native(e.metadata());
+            // Google documents have no file to download: show a shortcut that opens them.
+            let shown = if native {
+                format!("{name} ({}).url", native_label(e.metadata().content_type().unwrap_or("")))
+            } else {
+                name.to_string()
+            };
             // Google Drive allows duplicate names in one folder; only the first is reachable by path.
-            if name.is_empty() || !seen.insert(name.to_string()) {
+            if name.is_empty() || !seen.insert(shown.clone()) {
                 continue;
             }
-            let is_dir = e.metadata().is_dir();
-            let id = st.id_for(&join(&dir.path, name), is_dir, dirid);
-            if !st.dirty.contains_key(&id) {
+            let id = st.id_for(&join(&dir.path, &shown), is_dir, dirid);
+            if native {
+                let real_path = join(&dir.path, name);
+                let known = st.native.get(&id).filter(|n| n.real_path == real_path).and_then(|n| n.drive_id.clone());
+                st.native.insert(id, Native { real_path, drive_id: known });
+                let mtime = e.metadata().last_modified().map(SystemTime::from).unwrap_or(UNIX_EPOCH);
+                let mut a = make_attr(id, false, SHORTCUT_LEN, mtime);
+                a.mode = 0o444;
+                st.attrs.insert(id, (a, now));
+            } else if !st.dirty.contains_key(&id) {
                 st.attrs.insert(id, (meta_attr(id, is_dir, e.metadata()), now));
             }
-            entries.push((name.to_string(), id));
+            entries.push((shown, id));
         }
         // Files created here but not uploaded yet still belong in the listing.
         let pending: Vec<(String, fileid3)> = st
@@ -421,6 +638,9 @@ impl DriveFs {
         let node = self.node(id)?;
         if node.is_dir {
             return Err(nfsstat3::NFS3ERR_ISDIR);
+        }
+        if self.native_of(id).is_some() {
+            return Err(nfsstat3::NFS3ERR_ACCES); // Google documents are edited in the browser
         }
         let spool = self.spool_dir.join(id.to_string());
         let sp = spool.clone();
@@ -504,9 +724,11 @@ impl DriveFs {
     /// Upload dirty files: all of them (`all`), one file (`only`), or those idle long enough.
     /// Returns false if any selected upload failed.
     pub async fn flush(&self, all: bool, only: Option<fileid3>) -> bool {
-        let _f = self.flush_lock.lock().await;
+        // Background passes run one at a time; uploading a single file (before a rename) does not
+        // wait for them, only for that file's own upload.
+        let _f = if only.is_none() { Some(self.flush_lock.lock().await) } else { None };
         let now = Instant::now();
-        let todo: Vec<(fileid3, String, Arc<File>, u64, u64)> = {
+        let todo: Vec<fileid3> = {
             let st = self.state.lock().unwrap();
             st.dirty
                 .iter()
@@ -514,11 +736,18 @@ impl DriveFs {
                     Some(o) => **id == o,
                     None => all || (d.last_write.elapsed() >= FLUSH_IDLE && now >= d.retry_at),
                 })
-                .filter_map(|(id, d)| st.nodes.get(id).map(|n| (*id, n.path.clone(), d.file.clone(), d.size, d.version)))
+                .map(|(id, _)| *id)
                 .collect()
         };
         let mut ok = true;
-        for (id, path, file, size, version) in todo {
+        for id in todo {
+            let _u = self.upload_locks.lock(id).await;
+            // Re-read under the file's lock: it may have been deleted, renamed or uploaded meanwhile.
+            let job = {
+                let st = self.state.lock().unwrap();
+                st.dirty.get(&id).and_then(|d| st.nodes.get(&id).map(|n| (n.path.clone(), d.file.clone(), d.size, d.version)))
+            };
+            let Some((path, file, size, version)) = job else { continue };
             bump(&self.stats.uploads);
             match self.upload(&path, file, size).await {
                 Ok(()) => {
@@ -681,6 +910,12 @@ impl NFSFileSystem for DriveFs {
     }
 
     async fn read(&self, id: fileid3, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
+        if self.native_of(id).is_some() {
+            let content = self.shortcut_content(id).await?;
+            let start = (offset as usize).min(content.len());
+            let end = (start + count as usize).min(content.len());
+            return Ok((content[start..end].to_vec(), end >= content.len()));
+        }
         let dirty = self.state.lock().unwrap().dirty.get(&id).map(|d| (d.file.clone(), d.size));
         if let Some((file, size)) = dirty {
             if offset >= size {
@@ -798,8 +1033,19 @@ impl NFSFileSystem for DriveFs {
         if node.is_dir && !self.children(id).await?.is_empty() {
             return Err(nfsstat3::NFS3ERR_NOTEMPTY);
         }
-        // Hold the flush lock so the uploader cannot re-create the file while we delete it.
-        let _f = self.flush_lock.lock().await;
+        // A Google document's shortcut: delete (to Drive's Trash) the document it stands for.
+        if let Some(n) = self.native_of(id) {
+            self.op().delete(&n.real_path).await.map_err(|e| self.map_err(e))?;
+            let mut st = self.state.lock().unwrap();
+            st.native.remove(&id);
+            st.nodes.remove(&id);
+            st.by_path.remove(&node.path);
+            st.attrs.remove(&id);
+            st.listing_remove(dirid, &name);
+            return Ok(());
+        }
+        // Wait for this file's upload (if one is running) so it cannot re-create the file.
+        let _u = self.upload_locks.lock(id).await;
         let pending = self.state.lock().unwrap().dirty.remove(&id);
         let was_pending = pending.is_some();
         if let Some(d) = pending {
@@ -828,23 +1074,35 @@ impl NFSFileSystem for DriveFs {
         let to_name = name_str(to_filename)?;
         let id = self.lookup(from_dirid, from_filename).await?;
         let node = self.node(id)?;
-        if node.is_dir {
-            return Err(nfsstat3::NFS3ERR_NOTSUPP); // OpenDAL renames files only
+        if self.native_of(id).is_some() {
+            return Err(nfsstat3::NFS3ERR_ACCES); // rename Google documents in the browser
         }
         let to_dir = self.node(to_dirid)?;
         let to_path = join(&to_dir.path, &to_name);
         if to_path == node.path {
             return Ok(());
         }
-        if let Ok(existing) = self.lookup(to_dirid, to_filename).await
-            && self.node(existing)?.is_dir {
-                return Err(nfsstat3::NFS3ERR_ISDIR);
+        if node.is_dir && (to_path.starts_with(&format!("{}/", node.path)) || node.path.is_empty()) {
+            return Err(nfsstat3::NFS3ERR_INVAL); // a folder cannot move into itself
+        }
+        if let Ok(existing) = self.lookup(to_dirid, to_filename).await {
+            let target = self.node(existing)?;
+            if target.is_dir || node.is_dir {
+                // Never replace a folder (Drive would trash it with everything inside).
+                return Err(if target.is_dir && !node.is_dir { nfsstat3::NFS3ERR_ISDIR } else { nfsstat3::NFS3ERR_EXIST });
             }
+            if self.native_of(existing).is_some() {
+                return Err(nfsstat3::NFS3ERR_ACCES);
+            }
+        }
+        if node.is_dir {
+            return self.rename_dir(id, &node, from_dirid, &from_name, to_dirid, &to_name, to_path).await;
+        }
         // The source must exist on Drive before it can be moved there.
         if self.state.lock().unwrap().dirty.contains_key(&id) && !self.flush(false, Some(id)).await {
             return Err(nfsstat3::NFS3ERR_IO);
         }
-        let _f = self.flush_lock.lock().await;
+        let _u = self.upload_locks.lock(id).await;
         self.op().rename(&node.path, &to_path).await.map_err(|e| self.map_err(e))?;
         let mut st = self.state.lock().unwrap();
         if let Some(old) = st.by_path.remove(&to_path) {

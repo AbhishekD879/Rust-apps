@@ -4,8 +4,30 @@ use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 
-pub const MOUNT_OPTS: &str =
-    "anon,nolock,mtype=soft,fileaccess=6,casesensitive,lang=ansi,rsize=1024,wsize=1024,timeout=60,retry=2";
+/// Options for Windows' mount.exe. Each must be its own `-o`: a comma-separated list is not
+/// applied, and the drive then gets Windows' defaults (a 1.6 s timeout with one retry, which
+/// makes copies, moves and deletes fail whenever Google Drive takes a few seconds).
+/// timeout is in seconds (Windows caps it at 10); with retry=10 a slow call may take ~100 s
+/// before Windows reports an error. 1024 KB reads and writes per request.
+pub const MOUNT_OPTS: &[&str] = &[
+    "anon",
+    "nolock",
+    "mtype=soft",
+    "timeout=60",
+    "retry=10",
+    "rsize=1024",
+    "wsize=1024",
+    "fileaccess=777",
+    "casesensitive=no",
+    "lang=ansi",
+];
+
+fn mount_args(name: &str, letter: &str) -> Vec<String> {
+    let mut args: Vec<String> = MOUNT_OPTS.iter().flat_map(|o| ["-o".to_string(), o.to_string()]).collect();
+    args.push(format!("\\\\127.0.0.1\\{name}"));
+    args.push(letter.to_string());
+    args
+}
 
 fn command(exe: &str) -> Command {
     let mut c = Command::new(exe);
@@ -41,7 +63,8 @@ pub fn drive_letter(s: &str) -> Result<String> {
 pub fn mount(name: &str, letter: &str) -> Result<()> {
     crate::login::check_name(name)?;
     let letter = drive_letter(letter)?;
-    run("mount.exe", &["-o", MOUNT_OPTS, &format!("\\\\127.0.0.1\\{name}"), &letter])?;
+    let args = mount_args(name, &letter);
+    run("mount.exe", &args.iter().map(String::as_str).collect::<Vec<_>>())?;
     Ok(())
 }
 
@@ -89,6 +112,14 @@ mod tests {
         assert_eq!(drive_letter("Z:\\").unwrap(), "Z:");
         assert!(drive_letter("XY:").is_err());
         assert!(drive_letter("1:").is_err());
+    }
+
+    #[test]
+    fn each_option_gets_its_own_flag() {
+        let a = mount_args("main", "X:");
+        assert_eq!(&a[..4], ["-o", "anon", "-o", "nolock"]);
+        assert!(a.iter().all(|s| !s.contains(',')));
+        assert_eq!(a[a.len() - 2..], ["\\\\127.0.0.1\\main", "X:"]);
     }
 
     #[test]

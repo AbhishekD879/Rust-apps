@@ -105,6 +105,7 @@ async fn sync_accounts(multi: &MultiFs, watched: &WatchMap) {
                 match gdrive_operator(&a.creds) {
                     Ok(op) => {
                         fs.set_operator(op);
+                        fs.set_credentials(a.creds.clone());
                         let ok = check_signin(&a.name, &a.creds).await;
                         if let Some(w) = watched.lock().unwrap().get_mut(&a.name) {
                             *w = Watched { modified, email: a.creds.email.clone(), healthy: Some(ok) };
@@ -129,6 +130,7 @@ async fn sync_accounts(multi: &MultiFs, watched: &WatchMap) {
                         continue;
                     }
                 };
+                fs.set_credentials(a.creds.clone());
                 multi.add(Arc::new(fs));
                 watched
                     .lock()
