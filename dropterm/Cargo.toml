@@ -1,0 +1,43 @@
+[package]
+name = "dropterm"
+version = "0.1.0"
+edition = "2024"
+description = "A ddterm / Quake-style drop-down terminal for Windows, written in Rust"
+license = "MIT"
+
+[dependencies]
+alacritty_terminal = "0.26"
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts"] }
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+log = "0.4"
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_System_Threading",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_Security",
+    "Win32_UI_HiDpi",
+]
+
+# alacritty_terminal 0.26 with two Windows leak fixes (shell process/thread handles, exit-watcher context): see
+# vendor/alacritty_terminal/src/tty/windows/{child,conpty}.rs, marked "dropterm patch".
+[patch.crates-io]
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

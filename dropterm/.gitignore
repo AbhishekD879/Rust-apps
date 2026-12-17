@@ -1,0 +1,3 @@
+/target
+# Alacritty's 46 MB reference-test recordings are not needed to build dropterm.
+/vendor/alacritty_terminal/tests/ref/
