@@ -810,6 +810,7 @@ mod tests {
 
         lister
             .process_file(GdriveFile {
+                file_extension: None,
                 mime_type: "application/vnd.google-apps.folder".to_string(),
                 id: "dir-id".to_string(),
                 name: "dir".to_string(),

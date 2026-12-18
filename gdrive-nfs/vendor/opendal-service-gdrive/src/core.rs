@@ -343,7 +343,7 @@ impl GdriveCore {
         url = url.push("q", &percent_encode_path(&q));
         url = url.push(
             "fields",
-            "nextPageToken,files(id,name,mimeType,size,modifiedTime,parents)",
+            "nextPageToken,files(id,name,mimeType,size,modifiedTime,parents,fileExtension)",
         );
         if !next_page_token.is_empty() {
             url = url.push("pageToken", next_page_token);
@@ -397,7 +397,7 @@ impl GdriveCore {
         // Include 'parents' field to know which directory each file belongs to
         url = url.push(
             "fields",
-            "nextPageToken,files(id,name,mimeType,size,modifiedTime,parents)",
+            "nextPageToken,files(id,name,mimeType,size,modifiedTime,parents,fileExtension)",
         );
         if !next_page_token.is_empty() {
             url = url.push("pageToken", next_page_token);
@@ -987,6 +987,10 @@ impl crate::path_index::GdrivePathQueryer for GdrivePathQuery {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct GdriveFile {
+    // gdrive-nfs patch: the extension Drive recorded for the file (from its original name),
+    // requested in listings. Passed on with the id as user metadata, see below.
+    #[serde(default)]
+    pub file_extension: Option<String>,
     pub mime_type: String,
     pub id: String,
     pub name: String,
@@ -1056,6 +1060,13 @@ pub(crate) fn metadata_from_gdrive_file(file: &GdriveFile) -> Result<Metadata> {
             MetadataBuilder::unknown()
         };
     metadata.content_type(file.mime_type.clone());
+    // gdrive-nfs patch: hand the Drive id and recorded extension to the caller, so a file whose
+    // name cannot be used as a path (it contains "/") can still be reached by id.
+    let mut extra = vec![("drive-id".to_string(), file.id.clone())];
+    if let Some(ext) = file.file_extension.as_ref().filter(|e| !e.is_empty()) {
+        extra.push(("drive-ext".to_string(), ext.clone()));
+    }
+    metadata.user_metadata(extra);
     if let Some(revision_id) = &file.head_revision_id {
         metadata.version(revision_id);
     }
@@ -1242,6 +1253,7 @@ mod tests {
     }
     fn gdrive_file(mime_type: &str, size: Option<&str>) -> GdriveFile {
         GdriveFile {
+            file_extension: None,
             mime_type: mime_type.to_string(),
             id: "file-id".to_string(),
             name: "name".to_string(),

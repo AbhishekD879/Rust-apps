@@ -66,6 +66,116 @@ struct Dirty {
     retry_at: Instant,
 }
 
+/// A Drive file shown under another name: its Drive name cannot be used as is on Windows (it
+/// holds `/`, `:`, `?`... or lacks an extension), or another file in the folder has the same name.
+/// Such a file is reached by its Drive id, never by path.
+#[derive(Clone)]
+struct Alias {
+    drive_id: String,
+}
+
+/// The Drive name made usable as a Windows file name: each character Windows forbids
+/// (`\ / : * ? " < > |`, control characters) becomes `_` ("https://a.b" shows as "https___a.b"),
+/// as does a trailing dot or space (Windows would drop it). Plain ASCII on purpose: the Windows
+/// NFS client reads names in the ANSI code page, so look-alike Unicode characters come out garbled.
+fn win_safe(name: &str) -> String {
+    let mut s: String = name
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if (c as u32) < 32 => '_',
+            c => c,
+        })
+        .collect();
+    if s.chars().count() > 1 && (s.ends_with(' ') || s.ends_with('.')) {
+        s.pop();
+        s.push('_');
+    }
+    s
+}
+
+/// True if `name` ends in what looks like a file extension (".mp3", ".jpeg", ".7z").
+fn has_ext(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(stem, ext)| !stem.is_empty() && (1..=5).contains(&ext.len()) && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// Extension for a file type, for files whose Drive name has none.
+fn ext_for_mime(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "audio/mp4" | "audio/x-m4a" | "audio/m4a" => "m4a",
+        "audio/aac" => "aac",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/amr" => "amr",
+        "audio/ogg" => "ogg",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/3gpp" | "video/3gpp" => "3gp",
+        "video/mp4" => "mp4",
+        "video/quicktime" => "mov",
+        "video/x-matroska" => "mkv",
+        "video/webm" => "webm",
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/heic" | "image/heif" => "heic",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "text/plain" => "txt",
+        "text/html" => "html",
+        "text/csv" => "csv",
+        "application/json" => "json",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        _ => return None,
+    })
+}
+
+/// The name a Drive file is shown under: Windows-safe, with an extension added when the Drive
+/// name has none (from the extension Drive recorded at upload, else from the file type).
+fn shown_file_name(real: &str, drive_ext: Option<&str>, mime: Option<&str>) -> String {
+    let safe = win_safe(real);
+    if has_ext(real) {
+        return safe;
+    }
+    let ext = drive_ext.filter(|e| (1..=5).contains(&e.len()) && e.chars().all(|c| c.is_ascii_alphanumeric())).or_else(|| mime.and_then(ext_for_mime));
+    match ext {
+        // "Abhishek 25 Dec." + m4a: reuse the trailing dot instead of showing it as "_".
+        Some(ext) if real.ends_with('.') && !real.ends_with("..") => format!("{}.{ext}", win_safe(&real[..real.len() - 1])),
+        Some(ext) => format!("{safe}.{ext}"),
+        None => safe,
+    }
+}
+
+/// "name (2).ext" for the n-th file with the same shown name.
+fn numbered(name: &str, n: usize) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if has_ext(name) => format!("{stem} ({n}).{ext}"),
+        _ => format!("{name} ({n})"),
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::*;
+
+    #[test]
+    fn windows_safe_names() {
+        assert_eq!(shown_file_name("https://www.fac.txt", Some("txt"), Some("text/plain")), "https___www.fac.txt");
+        assert_eq!(shown_file_name("Emotion 2", None, Some("audio/mp4")), "Emotion 2.m4a");
+        assert_eq!(shown_file_name("Rupesh", Some("m4a"), Some("audio/mpeg")), "Rupesh.m4a");
+        assert_eq!(shown_file_name("Abhishek 25 Dec.", Some("m4a"), Some("audio/mpeg")), "Abhishek 25 Dec.m4a");
+        assert_eq!(shown_file_name("commitment.mp3", Some("mp3"), Some("audio/mpeg")), "commitment.mp3");
+        assert_eq!(shown_file_name("notes", None, Some("application/x-unknown")), "notes");
+        assert_eq!(shown_file_name("a?b", None, None), "a_b");
+        assert_eq!(win_safe("trailing. "), "trailing._");
+        assert_eq!(numbered("https___www.fac.txt", 2), "https___www.fac (2).txt");
+        assert_eq!(numbered("Emotion", 3), "Emotion (3)");
+        assert!(!has_ext("Abhishek 25 Dec."));
+        assert!(!has_ext(".bashrc"));
+    }
+}
+
 /// A Google Docs/Sheets/Slides/... file. These have no bytes to download, so they are shown as a
 /// read-only Internet Shortcut ("Name (Google Doc).url") that opens the document in the browser.
 #[derive(Clone)]
@@ -141,6 +251,8 @@ struct State {
     listings: HashMap<fileid3, Listing>,
     dirty: HashMap<fileid3, Dirty>,
     native: HashMap<fileid3, Native>,
+    /// Files shown under another name than their Drive name; reached by Drive id.
+    aliases: HashMap<fileid3, Alias>,
 }
 
 impl State {
@@ -208,6 +320,8 @@ pub struct DriveFs {
     /// Sign-in used to look up Drive ids for Google-document shortcuts (None for local test drives).
     creds: RwLock<Option<crate::login::Credentials>>,
     token: tokio::sync::Mutex<Option<(String, Instant)>>,
+    /// For Drive API calls made by id (files whose names cannot be used as paths).
+    http: reqwest::Client,
     pub stats: Arc<Stats>,
 }
 
@@ -329,13 +443,54 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> std::io::Result<T> + Se
     }
 }
 
+/// Where a file's bytes come from: its path, or (for a file shown under another name) its Drive id.
+#[derive(Clone)]
+enum Source {
+    Path(Operator, String),
+    DriveId { http: reqwest::Client, token: String, id: String },
+}
+
+impl Source {
+    async fn read(&self, start: u64, end: u64) -> Result<Bytes, opendal::Error> {
+        match self {
+            Source::Path(op, path) => Ok(op.read_with(path).range(start..end).await?.to_bytes()),
+            Source::DriveId { http, token, id } => {
+                let err = |kind, msg: String| opendal::Error::new(kind, msg);
+                let resp = http
+                    .get(format!("https://www.googleapis.com/drive/v3/files/{id}"))
+                    .query(&[("alt", "media"), ("supportsAllDrives", "true")])
+                    .bearer_auth(token)
+                    .header("Range", format!("bytes={start}-{}", end - 1))
+                    .send()
+                    .await
+                    .map_err(|e| err(ErrorKind::Unexpected, format!("download by id: {e}")).set_temporary())?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let kind = match status.as_u16() {
+                        401 | 403 => ErrorKind::PermissionDenied,
+                        404 => ErrorKind::NotFound,
+                        429 => ErrorKind::RateLimited,
+                        _ => ErrorKind::Unexpected,
+                    };
+                    return Err(err(kind, format!("download by id: HTTP {status}")));
+                }
+                let data = resp.bytes().await.map_err(|e| err(ErrorKind::Unexpected, format!("download by id: {e}")).set_temporary())?;
+                // A server that ignores Range sends the whole file: keep only the asked part.
+                if status.as_u16() == 200 && data.len() as u64 > end - start {
+                    return Ok(data.slice(start as usize..(end as usize).min(data.len())));
+                }
+                Ok(data)
+            }
+        }
+    }
+}
+
 /// Download one chunk, merging concurrent requests for the same chunk.
 async fn fetch_chunk(
-    op: Operator,
+    src: Source,
     cache: Arc<Mutex<ChunkCache>>,
     locks: Arc<KeyedLocks<ChunkKey>>,
     stats: Arc<Stats>,
-    path: String,
     key: ChunkKey,
     size: u64,
 ) -> Result<Bytes, opendal::Error> {
@@ -351,7 +506,7 @@ async fn fetch_chunk(
     let start = key.2 * CHUNK;
     let end = (start + CHUNK).min(size);
     bump(&stats.api_reads);
-    let data = op.read_with(&path).range(start..end).await?.to_bytes();
+    let data = src.read(start, end).await?;
     cache.lock().unwrap().put(key, data.clone());
     Ok(data)
 }
@@ -378,6 +533,7 @@ impl DriveFs {
             upload_locks: KeyedLocks::default(),
             creds: RwLock::new(None),
             token: tokio::sync::Mutex::new(None),
+            http: reqwest::Client::builder().connect_timeout(Duration::from_secs(20)).read_timeout(Duration::from_secs(60)).build().map_err(std::io::Error::other)?,
             stats: Arc::new(Stats::default()),
         })
     }
@@ -452,6 +608,67 @@ impl DriveFs {
 
     fn native_of(&self, id: fileid3) -> Option<Native> {
         self.state.lock().unwrap().native.get(&id).cloned()
+    }
+
+    fn alias_of(&self, id: fileid3) -> Option<Alias> {
+        self.state.lock().unwrap().aliases.get(&id).cloned()
+    }
+
+    /// Where to read `id` from: its path, or its Drive id when it is shown under another name.
+    async fn source(&self, id: fileid3) -> Result<Source, nfsstat3> {
+        match self.alias_of(id) {
+            Some(a) => {
+                let token = self.access_token().await.ok_or(nfsstat3::NFS3ERR_IO)?;
+                Ok(Source::DriveId { http: self.http.clone(), token, id: a.drive_id })
+            }
+            None => Ok(Source::Path(self.op(), self.node(id)?.path)),
+        }
+    }
+
+    /// PATCH a Drive file by id (`body` as JSON, `query` as extra URL parameters).
+    async fn patch_by_id(&self, drive_id: &str, body: serde_json::Value, query: &[(&str, &str)]) -> Result<(), nfsstat3> {
+        let token = self.access_token().await.ok_or(nfsstat3::NFS3ERR_IO)?;
+        let resp = self
+            .http
+            .patch(format!("https://www.googleapis.com/drive/v3/files/{drive_id}"))
+            .query(&[("supportsAllDrives", "true"), ("fields", "id")])
+            .query(query)
+            .bearer_auth(token)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| {
+                tracing::warn!("[{}] Drive update failed: {e}", self.name);
+                nfsstat3::NFS3ERR_IO
+            })?;
+        match resp.status().as_u16() {
+            200 => Ok(()),
+            401 | 403 => Err(nfsstat3::NFS3ERR_ACCES),
+            404 => Err(nfsstat3::NFS3ERR_NOENT),
+            s => {
+                tracing::warn!("[{}] Drive update failed: HTTP {s}", self.name);
+                Err(nfsstat3::NFS3ERR_IO)
+            }
+        }
+    }
+
+    /// Drive id of the folder at `path` ("" is My Drive).
+    async fn folder_drive_id(&self, path: &str) -> Result<String, nfsstat3> {
+        if path.is_empty() {
+            return Ok("root".to_string());
+        }
+        self.drive_id(path).await.ok_or(nfsstat3::NFS3ERR_IO)
+    }
+
+    /// Drop `id` (at `path`, listed as `name` in `dirid`) from every map.
+    fn forget(&self, id: fileid3, dirid: fileid3, path: &str, name: &str) {
+        let mut st = self.state.lock().unwrap();
+        st.native.remove(&id);
+        st.aliases.remove(&id);
+        st.nodes.remove(&id);
+        st.by_path.remove(path);
+        st.attrs.remove(&id);
+        st.listing_remove(dirid, name);
     }
 
     /// Rename or move a folder. Drive moves it by id, contents included, so here only the
@@ -569,23 +786,47 @@ impl DriveFs {
             if e.path().trim_start_matches('/') == dir_op.trim_start_matches('/') {
                 continue; // some backends include the directory itself
             }
-            let name = e.name().trim_end_matches('/');
+            // The real Drive name, which may itself contain "/" (e.name() would cut it there).
+            let rel = e.path().trim_start_matches('/');
+            let name = rel.strip_prefix(dir_op.trim_start_matches('/')).unwrap_or(rel).trim_end_matches('/');
             let is_dir = e.metadata().is_dir();
             let native = !is_dir && is_native(e.metadata());
-            // Google documents have no file to download: show a shortcut that opens them.
-            let shown = if native {
-                format!("{name} ({}).url", native_label(e.metadata().content_type().unwrap_or("")))
-            } else {
+            let user = e.metadata().user_metadata();
+            let drive_id = user.as_ref().and_then(|u| u.get("drive-id")).map(str::to_string);
+            let mime = e.metadata().content_type();
+            let mut shown = if native {
+                // Google documents have no file to download: show a shortcut that opens them.
+                format!("{} ({}).url", win_safe(name), native_label(mime.unwrap_or("")))
+            } else if is_dir {
                 name.to_string()
+            } else {
+                shown_file_name(name, user.as_ref().and_then(|u| u.get("drive-ext")), mime)
             };
-            // Google Drive allows duplicate names in one folder; only the first is reachable by path.
-            if name.is_empty() || !seen.insert(shown.clone()) {
-                continue;
+            if name.is_empty() || (is_dir && name.contains('/')) {
+                continue; // a folder named with "/" cannot be listed by path
             }
+            // Drive allows several files with one name in a folder: number the later ones.
+            if seen.contains(&shown) {
+                if is_dir || native || drive_id.is_none() {
+                    continue;
+                }
+                let base = shown.clone();
+                shown = (2..).map(|n| numbered(&base, n)).find(|s| !seen.contains(s)).unwrap();
+            }
+            seen.insert(shown.clone());
             let id = st.id_for(&join(&dir.path, &shown), is_dir, dirid);
+            // A plain file shown under another name is reached by its Drive id.
+            match drive_id.clone().filter(|_| !is_dir && !native && shown != name) {
+                Some(drive_id) => {
+                    st.aliases.insert(id, Alias { drive_id });
+                }
+                None => {
+                    st.aliases.remove(&id);
+                }
+            }
             if native {
                 let real_path = join(&dir.path, name);
-                let known = st.native.get(&id).filter(|n| n.real_path == real_path).and_then(|n| n.drive_id.clone());
+                let known = drive_id.or_else(|| st.native.get(&id).filter(|n| n.real_path == real_path).and_then(|n| n.drive_id.clone()));
                 st.native.insert(id, Native { real_path, drive_id: known });
                 let mtime = e.metadata().last_modified().map(SystemTime::from).unwrap_or(UNIX_EPOCH);
                 let mut a = make_attr(id, false, SHORTCUT_LEN, mtime);
@@ -646,7 +887,19 @@ impl DriveFs {
         let sp = spool.clone();
         let file = Arc::new(blocking(move || File::options().read(true).write(true).create(true).truncate(true).open(sp)).await?);
         let mut size = 0;
-        if !truncate {
+        if !truncate && self.alias_of(id).is_some() {
+            // Shown under another name: fetch the current content by Drive id.
+            size = self.getattr(id).await?.size;
+            let src = self.source(id).await?;
+            let mut off = 0;
+            while off < size {
+                let end = (off + TRANSFER).min(size);
+                let buf = src.read(off, end).await.map_err(|e| self.map_err(e))?;
+                let f = file.clone();
+                blocking(move || pwrite(&f, &buf, off)).await?;
+                off = end;
+            }
+        } else if !truncate {
             let op = self.op();
             match op.stat(&node.path).await {
                 Ok(meta) => {
@@ -721,6 +974,73 @@ impl DriveFs {
         Ok(())
     }
 
+    /// Replace the content of the Drive file `drive_id` (a file shown under another name), keeping
+    /// its id, name and place: a resumable upload sent in TRANSFER-sized pieces.
+    async fn upload_by_id(&self, drive_id: &str, file: Arc<File>, size: u64) -> Result<(), opendal::Error> {
+        fn status_err(status: reqwest::StatusCode) -> opendal::Error {
+            let kind = match status.as_u16() {
+                401 | 403 => ErrorKind::PermissionDenied,
+                404 => ErrorKind::NotFound,
+                429 => ErrorKind::RateLimited,
+                _ => ErrorKind::Unexpected,
+            };
+            let e = opendal::Error::new(kind, format!("upload by id: HTTP {status}"));
+            if status.is_server_error() || status.as_u16() == 429 { e.set_temporary() } else { e }
+        }
+        let net = |e: reqwest::Error| opendal::Error::new(ErrorKind::Unexpected, format!("upload by id: {e}")).set_temporary();
+        let token = self.access_token().await.ok_or_else(|| opendal::Error::new(ErrorKind::PermissionDenied, "upload by id: not signed in"))?;
+        let url = format!("https://www.googleapis.com/upload/drive/v3/files/{drive_id}");
+        if size == 0 {
+            let r = self.http.patch(&url).query(&[("uploadType", "media"), ("supportsAllDrives", "true")]).bearer_auth(&token).body(Vec::<u8>::new()).send().await.map_err(net)?;
+            return if r.status().is_success() { Ok(()) } else { Err(status_err(r.status())) };
+        }
+        let r = self
+            .http
+            .patch(&url)
+            .query(&[("uploadType", "resumable"), ("supportsAllDrives", "true")])
+            .bearer_auth(&token)
+            .header("X-Upload-Content-Length", size)
+            .json(&serde_json::json!({}))
+            .send()
+            .await
+            .map_err(net)?;
+        if !r.status().is_success() {
+            return Err(status_err(r.status()));
+        }
+        let session = r
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| opendal::Error::new(ErrorKind::Unexpected, "upload by id: no upload session"))?
+            .to_string();
+        let mut off = 0;
+        while off < size {
+            let len = (size - off).min(TRANSFER) as usize;
+            let f = file.clone();
+            let buf = tokio::task::spawn_blocking(move || {
+                let mut b = vec![0u8; len];
+                let n = pread(&f, &mut b, off)?;
+                b.truncate(n);
+                Ok::<_, std::io::Error>(b)
+            })
+            .await
+            .map_err(|e| opendal::Error::new(ErrorKind::Unexpected, e.to_string()))?
+            .map_err(|e| opendal::Error::new(ErrorKind::Unexpected, e.to_string()))?;
+            if buf.len() != len {
+                return Err(opendal::Error::new(ErrorKind::Unexpected, "upload by id: spool file shorter than expected"));
+            }
+            let end = off + len as u64;
+            let r = self.http.put(&session).header("Content-Range", format!("bytes {off}-{}/{size}", end - 1)).body(buf).send().await.map_err(net)?;
+            match r.status().as_u16() {
+                200 | 201 if end == size => return Ok(()),
+                308 if end < size => {}
+                _ => return Err(status_err(r.status())),
+            }
+            off = end;
+        }
+        Ok(())
+    }
+
     /// Upload dirty files: all of them (`all`), one file (`only`), or those idle long enough.
     /// Returns false if any selected upload failed.
     pub async fn flush(&self, all: bool, only: Option<fileid3>) -> bool {
@@ -749,7 +1069,11 @@ impl DriveFs {
             };
             let Some((path, file, size, version)) = job else { continue };
             bump(&self.stats.uploads);
-            match self.upload(&path, file, size).await {
+            let result = match self.alias_of(id) {
+                Some(a) => self.upload_by_id(&a.drive_id, file, size).await,
+                None => self.upload(&path, file, size).await,
+            };
+            match result {
                 Ok(()) => {
                     tracing::info!("[{}] uploaded {path} ({size} bytes)", self.name);
                     let mut st = self.state.lock().unwrap();
@@ -942,13 +1266,13 @@ impl NFSFileSystem for DriveFs {
             return Ok((Vec::new(), true));
         }
         let end = (offset + count as u64).min(size);
-        let path = self.node(id)?.path;
+        let src = self.source(id).await?;
         let st = stamp(&attr);
         let mut out = Vec::with_capacity((end - offset) as usize);
         let mut pos = offset;
         while pos < end {
             let idx = pos / CHUNK;
-            let data = fetch_chunk(self.op(), self.cache.clone(), self.chunk_locks.clone(), self.stats.clone(), path.clone(), (self.cache_ns | id, st, idx), size)
+            let data = fetch_chunk(src.clone(), self.cache.clone(), self.chunk_locks.clone(), self.stats.clone(), (self.cache_ns | id, st, idx), size)
                 .await
                 .map_err(|e| self.map_err(e))?;
             let in_chunk = (pos - idx * CHUNK) as usize;
@@ -962,9 +1286,9 @@ impl NFSFileSystem for DriveFs {
         // Read-ahead: start fetching the next chunk while the client is still reading this one.
         let next = (self.cache_ns | id, st, end / CHUNK + if end % CHUNK == 0 { 0 } else { 1 });
         if next.2 * CHUNK < size && !self.cache.lock().unwrap().contains(&next) && !self.chunk_locks.is_locked(&next) {
-            let (op, cache, locks, stats) = (self.op(), self.cache.clone(), self.chunk_locks.clone(), self.stats.clone());
+            let (cache, locks, stats) = (self.cache.clone(), self.chunk_locks.clone(), self.stats.clone());
             tokio::spawn(async move {
-                let _ = fetch_chunk(op, cache, locks, stats, path, next, size).await;
+                let _ = fetch_chunk(src, cache, locks, stats, next, size).await;
             });
         }
         Ok((out, end >= size))
@@ -1035,13 +1359,24 @@ impl NFSFileSystem for DriveFs {
         }
         // A Google document's shortcut: delete (to Drive's Trash) the document it stands for.
         if let Some(n) = self.native_of(id) {
-            self.op().delete(&n.real_path).await.map_err(|e| self.map_err(e))?;
-            let mut st = self.state.lock().unwrap();
-            st.native.remove(&id);
-            st.nodes.remove(&id);
-            st.by_path.remove(&node.path);
-            st.attrs.remove(&id);
-            st.listing_remove(dirid, &name);
+            match n.drive_id {
+                Some(d) => self.patch_by_id(&d, serde_json::json!({ "trashed": true }), &[]).await?,
+                None => self.op().delete(&n.real_path).await.map_err(|e| self.map_err(e))?,
+            }
+            self.forget(id, dirid, &node.path, &name);
+            return Ok(());
+        }
+        // A file shown under another name: move it to Drive's Trash by id.
+        if let Some(a) = self.alias_of(id) {
+            // Unsaved edits of a file being deleted are dropped, not uploaded afterwards.
+            let _u = self.upload_locks.lock(id).await;
+            if let Some(d) = self.state.lock().unwrap().dirty.remove(&id) {
+                let spool = d.spool;
+                drop(d.file);
+                tokio::task::spawn_blocking(move || std::fs::remove_file(spool));
+            }
+            self.patch_by_id(&a.drive_id, serde_json::json!({ "trashed": true }), &[]).await?;
+            self.forget(id, dirid, &node.path, &name);
             return Ok(());
         }
         // Wait for this file's upload (if one is running) so it cannot re-create the file.
@@ -1091,8 +1426,11 @@ impl NFSFileSystem for DriveFs {
                 // Never replace a folder (Drive would trash it with everything inside).
                 return Err(if target.is_dir && !node.is_dir { nfsstat3::NFS3ERR_ISDIR } else { nfsstat3::NFS3ERR_EXIST });
             }
-            if self.native_of(existing).is_some() {
+            if self.native_of(existing).is_some() || self.alias_of(existing).is_some() {
                 return Err(nfsstat3::NFS3ERR_ACCES);
+            }
+            if self.alias_of(id).is_some() {
+                return Err(nfsstat3::NFS3ERR_EXIST); // by id, Drive would keep both files
             }
         }
         if node.is_dir {
@@ -1103,7 +1441,23 @@ impl NFSFileSystem for DriveFs {
             return Err(nfsstat3::NFS3ERR_IO);
         }
         let _u = self.upload_locks.lock(id).await;
-        self.op().rename(&node.path, &to_path).await.map_err(|e| self.map_err(e))?;
+        if let Some(a) = self.alias_of(id) {
+            // Shown under another name: rename (and move) it by id. It then has the new name on
+            // Drive too, so it is reached by path from now on.
+            let mut parents = Vec::new();
+            if from_dirid != to_dirid {
+                parents.push(self.folder_drive_id(&to_dir.path).await?);
+                parents.push(self.folder_drive_id(&self.node(from_dirid)?.path).await?);
+            }
+            let query: Vec<(&str, &str)> = match parents.as_slice() {
+                [add, remove] => vec![("addParents", add.as_str()), ("removeParents", remove.as_str())],
+                _ => Vec::new(),
+            };
+            self.patch_by_id(&a.drive_id, serde_json::json!({ "name": to_name }), &query).await?;
+            self.state.lock().unwrap().aliases.remove(&id);
+        } else {
+            self.op().rename(&node.path, &to_path).await.map_err(|e| self.map_err(e))?;
+        }
         let mut st = self.state.lock().unwrap();
         if let Some(old) = st.by_path.remove(&to_path) {
             st.nodes.remove(&old);

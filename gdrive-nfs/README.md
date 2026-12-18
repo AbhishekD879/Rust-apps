@@ -88,9 +88,18 @@ gdrive-nfs mount personal Y:
   read-only shortcuts, e.g. `Budget (Google Sheet).url`: double-click opens the document in the
   browser. Deleting a shortcut moves the document to the Drive Trash; renaming one is refused
   (rename it on drive.google.com).
+- **Names Windows cannot use** are shown adjusted, and the file is reached by its Drive id, so it
+  opens, copies, saves edits, renames, moves and deletes normally:
+  - characters Windows forbids (`\ / : * ? " < > |`) and a trailing dot or space become `_`
+    (`https://www.fac.txt` shows as `https___www.fac.txt`);
+  - a name without an extension gets one, from the extension Drive recorded or the file type
+    (a recording named `Emotion 2` shows as `Emotion 2.m4a`). Renaming the file gives it that
+    name on Drive too.
 
 ## Limits
-- If a folder holds several files with the same name (Drive allows that), only the first is visible.
+- If a folder holds several files with the same name (Drive allows that), only one is visible.
+- Names are passed to Windows in its ANSI code page (`lang=ansi`): letters outside it (for example
+  Devanagari or emoji) show garbled.
 - Changes made elsewhere (drive.google.com, phone) show up within 10 seconds.
 - Deleting goes to the Google Drive **Trash**.
 - Ctrl+C uploads pending changes before exiting. If an upload still fails, a copy is saved in
@@ -133,4 +142,5 @@ through `[patch.crates-io]` in `Cargo.toml`:
   copies then deletes files instead.
 - **opendal-service-gdrive 0.60**: moving to another folder sends `addParents`/`removeParents` as
   URL parameters, where the Drive API reads them (in the request body they were ignored, so a
-  move only renamed the file in place).
+  move only renamed the file in place). Listings also ask for `fileExtension` and pass
+  each file's id and recorded extension on as user metadata (`drive-id`, `drive-ext`).
