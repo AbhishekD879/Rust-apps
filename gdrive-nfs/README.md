@@ -105,7 +105,9 @@ gdrive-nfs mount personal Y:
 - Ctrl+C uploads pending changes before exiting. If an upload still fails, a copy is saved in
   `%USERPROFILE%\.gdrive-nfs\unsaved\<name>\` so nothing is lost. A crash or power cut before the
   upload loses changes made in the last ~2 seconds.
-- The server remembers each file it has seen (about 100 bytes per file) until it restarts.
+- The server remembers each file it has seen (about 100 bytes per file) and keeps that list in
+  `%TEMP%\gdrive-nfs-spool\<name>.ids`, so drives and folders Windows already has open keep
+  working after the app restarts. Deleting that file is safe: open folders then need a remount.
 - No symlinks. Permissions and timestamps are not stored.
 
 ## One-time setup

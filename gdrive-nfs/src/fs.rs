@@ -253,14 +253,19 @@ struct State {
     native: HashMap<fileid3, Native>,
     /// Files shown under another name than their Drive name; reached by Drive id.
     aliases: HashMap<fileid3, Alias>,
+    /// Changes to `nodes` not yet appended to the id file (see `DriveFs::save_ids`).
+    id_log: Vec<u8>,
 }
 
 impl State {
     fn id_for(&mut self, path: &str, is_dir: bool, parent: fileid3) -> fileid3 {
         if let Some(&id) = self.by_path.get(path) {
-            if let Some(n) = self.nodes.get_mut(&id) {
+            if let Some(n) = self.nodes.get_mut(&id)
+                && (n.is_dir != is_dir || n.parent != parent)
+            {
                 n.is_dir = is_dir;
                 n.parent = parent;
+                self.record(id);
             }
             return id;
         }
@@ -268,7 +273,23 @@ impl State {
         self.next_id += 1;
         self.nodes.insert(id, Node { path: path.to_string(), is_dir, parent });
         self.by_path.insert(path.to_string(), id);
+        self.record(id);
         id
+    }
+
+    /// Note `id`'s current node (or that it is gone) for the id file.
+    fn record(&mut self, id: fileid3) {
+        let line = match self.nodes.get(&id) {
+            Some(n) => id_line(id, n),
+            None => format!("{id}\t-\n"),
+        };
+        self.id_log.extend_from_slice(line.as_bytes());
+    }
+
+    fn drop_node(&mut self, id: fileid3) {
+        if self.nodes.remove(&id).is_some() {
+            self.record(id);
+        }
     }
 
     fn listing_insert(&mut self, dirid: fileid3, name: &str, id: fileid3) {
@@ -305,6 +326,8 @@ pub struct DriveFs {
     pub name: String,
     op: RwLock<Operator>,
     spool_dir: PathBuf,
+    /// Where file ids are kept between runs, so Windows' cached handles stay valid.
+    ids_file: PathBuf,
     state: Mutex<State>,
     list_locks: KeyedLocks<fileid3>,
     dirty_locks: KeyedLocks<fileid3>,
@@ -511,18 +534,91 @@ async fn fetch_chunk(
     Ok(data)
 }
 
+/// One line of the id file: `id<TAB>parent<TAB>d|f<TAB>path`, or `id<TAB>-` once it is gone.
+fn id_line(id: fileid3, n: &Node) -> String {
+    format!("{id}\t{}\t{}\t{}\n", n.parent, if n.is_dir { 'd' } else { 'f' }, escape(&n.path))
+}
+
+/// Paths in the id file: one line per change, so tab, newline and backslash are escaped.
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some(o) => out.push(o),
+            None => {}
+        }
+    }
+    out
+}
+
+/// Load the ids of earlier runs (the last line about an id wins) and rewrite the file
+/// compactly. A missing or damaged file only means handles from earlier runs are stale.
+fn load_ids(file: &std::path::Path, st: &mut State) {
+    let Ok(text) = std::fs::read_to_string(file) else { return };
+    let mut latest: HashMap<fileid3, Option<Node>> = HashMap::new();
+    for line in text.lines() {
+        let mut f = line.splitn(4, '\t');
+        let Some(Ok(id)) = f.next().map(str::parse::<fileid3>) else { continue };
+        if id <= ROOT_ID {
+            continue;
+        }
+        match (f.next(), f.next(), f.next()) {
+            (Some("-"), None, None) => {
+                latest.insert(id, None);
+            }
+            (Some(parent), Some(kind @ ("d" | "f")), Some(path)) => {
+                let Ok(parent) = parent.parse() else { continue };
+                latest.insert(id, Some(Node { path: unescape(path), is_dir: kind == "d", parent }));
+            }
+            _ => {}
+        }
+    }
+    let mut ids: Vec<(fileid3, Node)> = latest.into_iter().filter_map(|(i, n)| n.map(|n| (i, n))).collect();
+    ids.sort_by_key(|(i, _)| *i);
+    for (id, node) in ids {
+        st.next_id = st.next_id.max(id + 1);
+        // Two ids for one path (a lost line): the newer id wins.
+        if let Some(old) = st.by_path.insert(node.path.clone(), id) {
+            st.nodes.remove(&old);
+        }
+        st.nodes.insert(id, node);
+    }
+    let mut ids: Vec<_> = st.nodes.iter().collect();
+    ids.sort_by_key(|(i, _)| **i);
+    let out: String = ids.into_iter().map(|(i, n)| id_line(*i, n)).collect();
+    let tmp = file.with_extension("ids.tmp");
+    if std::fs::write(&tmp, out).is_ok() {
+        let _ = std::fs::rename(&tmp, file);
+    }
+}
+
 impl DriveFs {
     pub fn new(name: &str, op: Operator, spool_dir: PathBuf) -> std::io::Result<Self> {
         // Leftovers of an earlier run are unreachable; start clean.
         let _ = std::fs::remove_dir_all(&spool_dir);
         std::fs::create_dir_all(&spool_dir)?;
+        let ids_file = spool_dir.with_extension("ids");
         let mut st = State { next_id: ROOT_ID + 1, ..Default::default() };
+        load_ids(&ids_file, &mut st);
         st.nodes.insert(ROOT_ID, Node { path: String::new(), is_dir: true, parent: ROOT_ID });
         st.by_path.insert(String::new(), ROOT_ID);
         Ok(DriveFs {
             name: name.to_string(),
             op: RwLock::new(op),
             spool_dir,
+            ids_file,
             state: Mutex::new(st),
             list_locks: KeyedLocks::default(),
             dirty_locks: KeyedLocks::default(),
@@ -665,7 +761,7 @@ impl DriveFs {
         let mut st = self.state.lock().unwrap();
         st.native.remove(&id);
         st.aliases.remove(&id);
-        st.nodes.remove(&id);
+        st.drop_node(id);
         st.by_path.remove(path);
         st.attrs.remove(&id);
         st.listing_remove(dirid, name);
@@ -710,6 +806,7 @@ impl DriveFs {
             st.by_path.insert(new_path.clone(), i);
             if let Some(n) = st.nodes.get_mut(&i) {
                 n.path = new_path;
+                st.record(i);
             }
             if let Some(n) = st.native.get_mut(&i) {
                 n.real_path = format!("{to_path}{}", &n.real_path[old.len()..]);
@@ -974,6 +1071,23 @@ impl DriveFs {
         Ok(())
     }
 
+    /// Append the id changes noted since the last call to the id file.
+    async fn save_ids(&self) {
+        let log = std::mem::take(&mut self.state.lock().unwrap().id_log);
+        if log.is_empty() {
+            return;
+        }
+        let path = self.ids_file.clone();
+        let r = tokio::task::spawn_blocking(move || {
+            use std::io::Write;
+            File::options().create(true).append(true).open(&path)?.write_all(&log)
+        })
+        .await;
+        if let Ok(Err(e)) = r {
+            tracing::warn!("[{}] could not save file ids: {e}", self.name);
+        }
+    }
+
     /// Replace the content of the Drive file `drive_id` (a file shown under another name), keeping
     /// its id, name and place: a resumable upload sent in TRANSFER-sized pieces.
     async fn upload_by_id(&self, drive_id: &str, file: Arc<File>, size: u64) -> Result<(), opendal::Error> {
@@ -1044,6 +1158,9 @@ impl DriveFs {
     /// Upload dirty files: all of them (`all`), one file (`only`), or those idle long enough.
     /// Returns false if any selected upload failed.
     pub async fn flush(&self, all: bool, only: Option<fileid3>) -> bool {
+        if only.is_none() {
+            self.save_ids().await;
+        }
         // Background passes run one at a time; uploading a single file (before a rename) does not
         // wait for them, only for that file's own upload.
         let _f = if only.is_none() { Some(self.flush_lock.lock().await) } else { None };
@@ -1394,7 +1511,7 @@ impl NFSFileSystem for DriveFs {
             Err(e) => return Err(self.map_err(e)),
         }
         let mut st = self.state.lock().unwrap();
-        st.nodes.remove(&id);
+        st.drop_node(id);
         st.by_path.remove(&node.path);
         st.attrs.remove(&id);
         st.listings.remove(&id);
@@ -1460,7 +1577,7 @@ impl NFSFileSystem for DriveFs {
         }
         let mut st = self.state.lock().unwrap();
         if let Some(old) = st.by_path.remove(&to_path) {
-            st.nodes.remove(&old);
+            st.drop_node(old);
             st.attrs.remove(&old);
             if let Some(d) = st.dirty.remove(&old) {
                 let spool = d.spool;
@@ -1472,6 +1589,7 @@ impl NFSFileSystem for DriveFs {
         if let Some(n) = st.nodes.get_mut(&id) {
             n.path = to_path;
             n.parent = to_dirid;
+            st.record(id);
         }
         st.attrs.remove(&id);
         st.listing_remove(from_dirid, &from_name);
@@ -1505,5 +1623,41 @@ impl NFSFileSystem for DriveFs {
 
     async fn readlink(&self, _id: fileid3) -> Result<nfspath3, nfsstat3> {
         Err(nfsstat3::NFS3ERR_NOTSUPP)
+    }
+}
+
+#[cfg(test)]
+mod id_file_tests {
+    use super::*;
+
+    #[test]
+    fn ids_survive_a_restart() {
+        let file = std::env::temp_dir().join(format!("gdrive-nfs-idtest-{}.ids", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let mut a = State { next_id: ROOT_ID + 1, ..Default::default() };
+        let dir = a.id_for("Ajay", true, ROOT_ID);
+        let odd = a.id_for("Ajay/tab\there \\ x", false, dir);
+        let gone = a.id_for("Ajay/old.txt", false, dir);
+        a.drop_node(gone);
+        let moved = a.id_for("Ajay/a.txt", false, dir);
+        a.nodes.get_mut(&moved).unwrap().path = "b.txt".into();
+        a.by_path.remove("Ajay/a.txt");
+        a.by_path.insert("b.txt".into(), moved);
+        a.record(moved);
+        std::fs::write(&file, &a.id_log).unwrap();
+
+        let mut b = State { next_id: ROOT_ID + 1, ..Default::default() };
+        load_ids(&file, &mut b);
+        assert_eq!(b.by_path.get("Ajay"), Some(&dir));
+        assert_eq!(b.by_path.get("Ajay/tab\there \\ x"), Some(&odd));
+        assert_eq!(b.by_path.get("b.txt"), Some(&moved));
+        assert!(!b.nodes.contains_key(&gone) && !b.by_path.contains_key("Ajay/a.txt"));
+        assert!(b.nodes[&dir].is_dir && b.nodes[&odd].parent == dir);
+        assert!(b.next_id > moved);
+        // The rewritten file loads to the same table.
+        let mut c = State { next_id: ROOT_ID + 1, ..Default::default() };
+        load_ids(&file, &mut c);
+        assert_eq!(c.by_path, b.by_path);
+        let _ = std::fs::remove_file(&file);
     }
 }

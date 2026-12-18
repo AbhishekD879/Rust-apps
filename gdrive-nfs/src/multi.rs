@@ -7,7 +7,7 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use nfsserve::nfs::{fattr3, fileid3, filename3, ftype3, nfspath3, nfsstat3, nfstime3, sattr3, specdata3};
+use nfsserve::nfs::{fattr3, fileid3, filename3, ftype3, nfs_fh3, nfspath3, nfsstat3, nfstime3, sattr3, specdata3};
 use nfsserve::vfs::{DirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 
 use crate::fs::DriveFs;
@@ -16,6 +16,22 @@ const ROOT: fileid3 = 1;
 const SHIFT: u32 = 40;
 const LOCAL_MASK: u64 = (1 << SHIFT) - 1;
 const DRIVE_ROOT_LOCAL: fileid3 = 1;
+
+/// Tag of the export root's handle.
+const STABLE_TAG: u64 = 0x6764_6e66_7300_0000; // "gdnfs"
+
+/// Tag of every handle of one drive, from its name (FNV-1a). Each drive keeps its file ids
+/// between runs (see `DriveFs`), so tag + id names the same file after a restart, even if the
+/// drive's number changed. The top bit keeps it clear of STABLE_TAG and of the start-time tags
+/// older versions used, which are now reported stale.
+fn drive_tag(name: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h | (1 << 63)
+}
 
 /// Drives are only ever appended, so a drive's number (and every file id) stays valid.
 #[derive(Default)]
@@ -51,6 +67,35 @@ impl MultiFs {
             return Err(nfsstat3::NFS3ERR_STALE);
         }
         Ok(Target::Drive(drives[d - 1].clone(), d, id & LOCAL_MASK))
+    }
+
+    /// NFS file handle for `id`: 8 bytes of tag + 8 bytes of the drive's own id.
+    ///
+    /// Windows keeps the handles it got (for the drive and for folders and files it opened) and
+    /// keeps using them after the server restarts, without looking them up again. So handles
+    /// must not change between runs: they name the drive by its name, not its number.
+    fn handle(&self, id: fileid3) -> nfs_fh3 {
+        let (tag, local) = match self.split(id) {
+            Ok(Target::Drive(fs, _, local)) => (drive_tag(&fs.name), local),
+            _ => (STABLE_TAG, ROOT),
+        };
+        let mut data = tag.to_le_bytes().to_vec();
+        data.extend_from_slice(&local.to_le_bytes());
+        nfs_fh3 { data }
+    }
+
+    fn handle_id(&self, fh: &nfs_fh3) -> Result<fileid3, nfsstat3> {
+        let bytes: [u8; 16] = fh.data.as_slice().try_into().map_err(|_| nfsstat3::NFS3ERR_BADHANDLE)?;
+        let tag = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let local = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+        if tag == STABLE_TAG {
+            return if local == ROOT { Ok(ROOT) } else { Err(nfsstat3::NFS3ERR_STALE) };
+        }
+        let drives = self.drives.read().unwrap();
+        match drives.iter().position(|d| drive_tag(&d.name) == tag) {
+            Some(i) if local != 0 && local <= LOCAL_MASK => Self::global(i + 1, local),
+            _ => Err(nfsstat3::NFS3ERR_STALE),
+        }
     }
 
     fn global(d: usize, local: fileid3) -> Result<fileid3, nfsstat3> {
@@ -239,6 +284,8 @@ pub struct Shared(pub Arc<MultiFs>);
 impl NFSFileSystem for Shared {
     fn capabilities(&self) -> VFSCapabilities { self.0.capabilities() }
     fn root_dir(&self) -> fileid3 { self.0.root_dir() }
+    fn id_to_fh(&self, id: fileid3) -> nfs_fh3 { self.0.handle(id) }
+    fn fh_to_id(&self, fh: &nfs_fh3) -> Result<fileid3, nfsstat3> { self.0.handle_id(fh) }
     async fn lookup(&self, d: fileid3, n: &filename3) -> Result<fileid3, nfsstat3> { self.0.lookup(d, n).await }
     async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> { self.0.getattr(id).await }
     async fn setattr(&self, id: fileid3, a: sattr3) -> Result<fattr3, nfsstat3> { self.0.setattr(id, a).await }
@@ -252,4 +299,35 @@ impl NFSFileSystem for Shared {
     async fn readdir(&self, d: fileid3, s: fileid3, m: usize) -> Result<ReadDirResult, nfsstat3> { self.0.readdir(d, s, m).await }
     async fn symlink(&self, d: fileid3, n: &filename3, l: &nfspath3, a: &sattr3) -> Result<(fileid3, fattr3), nfsstat3> { self.0.symlink(d, n, l, a).await }
     async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> { self.0.readlink(id).await }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+
+    fn start_time_tag() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+    }
+
+    #[test]
+    fn tags_do_not_collide() {
+        assert_ne!(drive_tag("main"), drive_tag("Y"));
+        for t in [drive_tag("main"), drive_tag("Y"), drive_tag("")] {
+            assert_ne!(t, STABLE_TAG);
+            assert!(t > start_time_tag() * 1000, "drive tags stay far above old start-time tags");
+        }
+    }
+
+    #[test]
+    fn root_handle_and_bad_handles() {
+        let fs = MultiFs::default();
+        let fh = fs.handle(ROOT);
+        assert_eq!(fh.data.len(), 16);
+        assert!(matches!(fs.handle_id(&fh), Ok(ROOT)));
+        // A handle from an older version (start-time tag) is stale.
+        let mut old = start_time_tag().to_le_bytes().to_vec();
+        old.extend_from_slice(&5u64.to_le_bytes());
+        assert!(matches!(fs.handle_id(&nfs_fh3 { data: old }), Err(nfsstat3::NFS3ERR_STALE)));
+        assert!(matches!(fs.handle_id(&nfs_fh3 { data: vec![1, 2, 3] }), Err(nfsstat3::NFS3ERR_BADHANDLE)));
+    }
 }
